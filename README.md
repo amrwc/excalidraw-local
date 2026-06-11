@@ -1,6 +1,6 @@
 # Excalidraw Local
 
-ChatGPT’d a local Excalidraw that writes the state to a file.
+Vibe-coded local Excalidraw server that writes the state to a file.
 
 ## Setup
 
@@ -10,4 +10,5 @@ nvm install --lts
 
 npm install
 node server.js
+node server.js path/to/some-board.json
 ```
