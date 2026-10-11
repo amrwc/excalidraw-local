@@ -2,6 +2,7 @@ import express from "express";
 import fs from "fs";
 import path from "path";
 import net from "net";
+import { createHash } from "node:crypto";
 
 const FILE = path.resolve(process.argv[2] || "./board.json");
 
@@ -28,6 +29,14 @@ function findAvailablePort() {
 const app = express();
 
 app.use(express.json({ limit: "50mb" }));
+app.use((req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
+
+function revision(raw) {
+  return '"' + createHash("sha256").update(raw).digest("hex") + '"';
+}
 
 // ---------- HTML ----------
 app.get("/", (req, res) => {
@@ -39,7 +48,10 @@ app.get("/", (req, res) => {
   <title>Local Excalidraw</title>
   <link rel="stylesheet" href="https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/dev/index.css" />
   <style>
-    html, body, #app { height: 100%; margin: 0; }
+    html, body { height: 100%; margin: 0; }
+    body { display: flex; flex-direction: column; }
+    #app { flex: 1; min-height: 0; }
+    #save-notice { padding: 12px; background: #fff3cd; color: #332701; font: 14px sans-serif; }
   </style>
   <script>
     window.EXCALIDRAW_ASSET_PATH = "https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/prod/";
@@ -55,6 +67,10 @@ app.get("/", (req, res) => {
   </script>
 </head>
 <body>
+  <div id="save-notice" role="alert" hidden>
+    <span id="save-message"></span>
+    <button id="reload-board" type="button">Reload newer content…</button>
+  </div>
   <div id="app"></div>
   <script type="module">
     import * as ExcalidrawLib from "https://esm.sh/@excalidraw/excalidraw@0.18.0/dist/dev/index.js?external=react,react-dom";
@@ -65,23 +81,82 @@ app.get("/", (req, res) => {
 
     let saveTimeout = null;
     let libSaveTimeout = null;
+    let version = null;
+    let saveQueue = Promise.resolve();
+    let pendingSaves = 0;
+    let blocked = false;
+    let discarding = false;
+
+    function stopSaving(message) {
+      blocked = true;
+      document.getElementById("save-message").textContent = message;
+      document.getElementById("save-notice").hidden = false;
+    }
+
+    document.getElementById("reload-board").onclick = () => {
+      if (confirm("Reload the saved board and discard unsaved work in this tab? Export any work you want to keep first.")) {
+        discarding = true;
+        location.reload();
+      }
+    };
+    window.addEventListener("beforeunload", (event) => {
+      if (!discarding && (blocked || pendingSaves || saveTimeout || libSaveTimeout)) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
+
+    function save(url, data) {
+      if (blocked) {
+        return;
+      }
+      const body = JSON.stringify(data);
+      pendingSaves++;
+      // Scene and library saves share one file revision, so send them in order.
+      saveQueue = saveQueue.then(async () => {
+        if (blocked) {
+          return;
+        }
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "If-Match": version },
+          body,
+        });
+        if (res.status === 409 || res.status === 428) {
+          stopSaving("Save conflict: the board changed elsewhere. Autosave is paused; your unsaved work remains in this tab. Export any work you want to keep before reloading.");
+          return;
+        }
+        if (!res.ok || !res.headers.get("ETag")) {
+          throw new Error("Save failed");
+        }
+        version = res.headers.get("ETag");
+      }).catch(() => {
+        stopSaving("Save failed. Autosave is paused; your work remains in this tab. Export any work you want to keep before reloading.");
+      }).finally(() => { pendingSaves--; });
+    }
 
     function debounce(fn) {
       clearTimeout(saveTimeout);
-      saveTimeout = setTimeout(fn, 500);
+      saveTimeout = setTimeout(() => { saveTimeout = null; fn(); }, 500);
     }
 
     function debounceLib(fn) {
       clearTimeout(libSaveTimeout);
-      libSaveTimeout = setTimeout(fn, 500);
+      libSaveTimeout = setTimeout(() => { libSaveTimeout = null; fn(); }, 500);
     }
 
     async function loadInitialData() {
       try {
         const res = await fetch("/load");
-        return await res.json();
+        if (!res.ok || !res.headers.get("ETag")) {
+          throw new Error("Load failed");
+        }
+        const data = await res.json();
+        version = res.headers.get("ETag");
+        return data;
       } catch {
-        return { elements: [], files: {}, appState: {}, libraryItems: [] };
+        stopSaving("Could not load the saved board. Saving is disabled. Reload to try again.");
+        return null;
       }
     }
 
@@ -123,11 +198,7 @@ app.get("/", (req, res) => {
 
         onLibraryChange: (items) => {
           debounceLib(() => {
-            fetch("/save-library", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ libraryItems: items }),
-            });
+            save("/save-library", { libraryItems: items });
           });
         },
 
@@ -145,13 +216,10 @@ app.get("/", (req, res) => {
                 files: excalidrawAPI.getFiles()
               };
 
-              fetch("/save", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(data),
-              });
+              save("/save", data);
             } catch (e) {
               console.error("SAVE ERROR:", e);
+              stopSaving("Save failed. Your work remains in this tab. Export it before reloading.");
             }
           });
         }
@@ -169,14 +237,10 @@ app.get("/", (req, res) => {
 // ---------- LOAD ----------
 app.get("/load", (req, res) => {
   try {
-    if (!fs.existsSync(FILE)) {
-      return res.json({ elements: [], appState: {}, files: {} });
-    }
-
     const raw = fs.readFileSync(FILE, "utf-8");
     const data = JSON.parse(raw);
 
-    return res.json({
+    return res.set("ETag", revision(raw)).json({
       elements: Array.isArray(data.elements) ? data.elements : [],
       appState: data.appState || {},
       files: data.files || {},
@@ -184,36 +248,39 @@ app.get("/load", (req, res) => {
     });
   } catch (e) {
     console.error("LOAD ERROR:", e);
-    return res.json({ elements: [], appState: {}, files: {} });
+    return res.sendStatus(500);
   }
 });
 
-// ---------- SAVE (atomic) ----------
-app.post("/save", (req, res) => {
+// Both routes compare against disk, including changes made outside this server.
+app.post(["/save", "/save-library"], (req, res) => {
   try {
-    const existing = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, "utf-8")) : {};
-    const data = { ...req.body, libraryItems: existing.libraryItems || [] };
+    const expected = req.get("If-Match");
+    if (!expected) {
+      return res.status(428).send("A board revision is required. Export unsaved work before reloading this tab.");
+    }
+    const raw = fs.readFileSync(FILE, "utf-8");
+    if (expected !== revision(raw)) {
+      return res.status(409).send("The board changed. Reload before saving.");
+    }
+    const existing = JSON.parse(raw);
+    const data = req.path === "/save-library"
+      ? { ...existing, libraryItems: req.body.libraryItems || [] }
+      : { ...req.body, libraryItems: existing.libraryItems || [] };
+    const next = JSON.stringify(data, null, 2);
     const tmp = FILE + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    // Keep compare/write synchronous so requests cannot interleave in this server.
+    fs.writeFileSync(tmp, next);
+    // Recheck after serialization and writing to catch external edits during that work.
+    // ponytail: external writers can still race the final rename; strict exclusion needs cooperating writers.
+    if (expected !== revision(fs.readFileSync(FILE, "utf-8"))) {
+      fs.unlinkSync(tmp);
+      return res.status(409).send("The board changed. Reload before saving.");
+    }
     fs.renameSync(tmp, FILE);
-    res.sendStatus(200);
+    res.set("ETag", revision(next)).sendStatus(200);
   } catch (e) {
     console.error("SAVE ERROR:", e);
-    res.sendStatus(500);
-  }
-});
-
-// ---------- SAVE LIBRARY ----------
-app.post("/save-library", (req, res) => {
-  try {
-    const existing = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, "utf-8")) : {};
-    existing.libraryItems = req.body.libraryItems || [];
-    const tmp = FILE + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(existing, null, 2));
-    fs.renameSync(tmp, FILE);
-    res.sendStatus(200);
-  } catch (e) {
-    console.error("SAVE LIBRARY ERROR:", e);
     res.sendStatus(500);
   }
 });
